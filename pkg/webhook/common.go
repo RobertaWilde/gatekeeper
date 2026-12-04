@@ -52,6 +52,7 @@ var (
 	deserializer                       = codecs.UniversalDeserializer()
 	errOldObjectIsNil                  = errors.New("oldObject cannot be nil for DELETE operations")
 	disableEnforcementActionValidation = flag.Bool("disable-enforcementaction-validation", false, "disable validation of the enforcementAction and scopedEnforcementActions field of a constraint")
+	templateAnalysisAction             = flag.String("template-analysis-action", "warn", "action to take when static analysis of a ConstraintTemplate detects rules that are always true, always false, or contradictory. Allowed values: warn (emit admission warnings), deny (reject the template), off (disable the check)")
 	logDenies                          = flag.Bool("log-denies", false, "log detailed info on each deny")
 	emitAdmissionEvents                = flag.Bool("emit-admission-events", false, "(alpha) emit Kubernetes events for each admission violation")
 	admissionEventsInvolvedNamespace   = flag.Bool("admission-events-involved-namespace", false, "emit admission events for each violation in the involved objects namespace, the default (false) generates events in the namespace Gatekeeper is installed in. Admission events from cluster-scoped resources will still follow the default behavior")

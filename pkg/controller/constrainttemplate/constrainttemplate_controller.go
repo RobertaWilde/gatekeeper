@@ -28,6 +28,8 @@ import (
 	constraintclient "github.com/open-policy-agent/frameworks/constraint/pkg/client"
 	"github.com/open-policy-agent/frameworks/constraint/pkg/core/templates"
 	statusv1beta1 "github.com/open-policy-agent/gatekeeper/v3/apis/status/v1beta1"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/analysis"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/analysis/gkadapter"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/constraint"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/constraintstatus"
@@ -55,6 +57,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -191,6 +194,7 @@ func newReconciler(mgr manager.Manager, cfClient *constraintclient.Client, wm *w
 		apiReader:       mgr.GetAPIReader(),
 		scheme:          mgr.GetScheme(),
 		cfClient:        cfClient,
+		recorder:        mgr.GetEventRecorderFor("constrainttemplate-analysis"),
 		watcher:         w,
 		statusWatcher:   statusW,
 		metrics:         r,
@@ -320,6 +324,7 @@ type ReconcileConstraintTemplate struct {
 	client.Client
 	apiReader       client.Reader
 	scheme          *runtime.Scheme
+	recorder        record.EventRecorder
 	watcher         *watch.Registrar
 	statusWatcher   *watch.Registrar
 	cfClient        *constraintclient.Client
@@ -464,6 +469,8 @@ func (r *ReconcileConstraintTemplate) Reconcile(ctx context.Context, request rec
 		return reconcile.Result{}, nil
 	}
 
+	r.reportAnalysis(ct, unversionedCT, logger)
+
 	proposedCRD := &apiextensionsv1.CustomResourceDefinition{}
 	if err := r.scheme.Convert(unversionedProposedCRD, proposedCRD, nil); err != nil {
 		logger.Error(err, "CRD conversion error")
@@ -509,6 +516,30 @@ func (r *ReconcileConstraintTemplate) Reconcile(ctx context.Context, request rec
 	persistStatus = true
 	persistErrorMessage = "update ct pod status error"
 	return result, err
+}
+
+// reportAnalysis runs static analysis over the ConstraintTemplate's policy
+// source and reports rules that are always true, always false, or
+// contradictory. Findings are logged and surfaced as Warning events on the
+// ConstraintTemplate; they never block reconciliation.
+func (r *ReconcileConstraintTemplate) reportAnalysis(ct *v1beta1.ConstraintTemplate, unversionedCT *templates.ConstraintTemplate, log logr.Logger) {
+	findings := analysis.Analyze(gkadapter.FromConstraintTemplate(unversionedCT))
+	if len(findings) == 0 {
+		return
+	}
+	messages := make([]string, 0, len(findings))
+	for _, finding := range findings {
+		log.Info("suspicious rule detected by static analysis",
+			"kind", string(finding.Kind),
+			"engine", string(finding.Engine),
+			"location", finding.Location,
+			"reason", finding.Reason)
+		messages = append(messages, finding.String())
+	}
+	if r.recorder != nil {
+		r.recorder.Eventf(ct, corev1.EventTypeWarning, "SuspiciousConstraintTemplate",
+			"static analysis detected %d suspicious rule(s): %s", len(findings), strings.Join(messages, "; "))
+	}
 }
 
 func (r *ReconcileConstraintTemplate) reportErrorOnCTStatus(_ context.Context, code, message string, status *statusv1beta1.ConstraintTemplatePodStatus, err error) error {

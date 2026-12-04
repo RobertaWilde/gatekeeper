@@ -36,6 +36,8 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/apis"
 	expansionunversioned "github.com/open-policy-agent/gatekeeper/v3/apis/expansion/unversioned"
 	mutationsunversioned "github.com/open-policy-agent/gatekeeper/v3/apis/mutations/unversioned"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/analysis"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/analysis/gkadapter"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/expansion"
 	exportutil "github.com/open-policy-agent/gatekeeper/v3/pkg/export/util"
@@ -186,6 +188,8 @@ func (h *validationHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.Errored(code, err)
 	}
 
+	analysisWarnings := h.templateAnalysisWarnings(&req)
+
 	requestResponse := unknownResponse
 	defer func() {
 		if h.reporter != nil {
@@ -236,6 +240,7 @@ func (h *validationHandler) Handle(ctx context.Context, req admission.Request) a
 
 	res := resp.Results()
 	denyMsgs, warnMsgs, auditResults := h.processValidationResults(res, &req)
+	warnMsgs = append(warnMsgs, analysisWarnings...)
 	var auditAnnotations map[string]string
 	if h.emitAdmissionAuditAnnotations && (h.admissionAuditAnnotationsIncludeSuccess || auditResults.totalViolations > 0) {
 		auditAnnotations, err = buildAdmissionAuditAnnotations(len(denyMsgs) == 0, auditResults)
@@ -627,7 +632,68 @@ func (h *validationHandler) validateTemplate(ctx context.Context, req *admission
 		return true, err
 	}
 
+	if templateAnalysisMode() == templateAnalysisDeny {
+		if findings := analysis.Analyze(gkadapter.FromConstraintTemplate(unversioned)); len(findings) > 0 {
+			return true, fmt.Errorf("ConstraintTemplate rejected by static analysis: %s", joinFindings(findings))
+		}
+	}
+
 	return false, nil
+}
+
+// template analysis actions for the --template-analysis-action flag.
+const (
+	templateAnalysisOff  = "off"
+	templateAnalysisWarn = "warn"
+	templateAnalysisDeny = "deny"
+)
+
+// templateAnalysisMode returns the configured template analysis action,
+// defaulting to warn for unrecognized values.
+func templateAnalysisMode() string {
+	switch *templateAnalysisAction {
+	case templateAnalysisOff, templateAnalysisDeny:
+		return *templateAnalysisAction
+	default:
+		return templateAnalysisWarn
+	}
+}
+
+// templateAnalysisWarnings returns admission warnings for ConstraintTemplate
+// requests whose policy source contains suspicious rules (always true,
+// always false, or contradictory), when the warn action is configured.
+func (h *validationHandler) templateAnalysisWarnings(req *admission.Request) []string {
+	if templateAnalysisMode() != templateAnalysisWarn {
+		return nil
+	}
+	if req.Kind.Group != "templates.gatekeeper.sh" || req.Kind.Kind != "ConstraintTemplate" {
+		return nil
+	}
+	if req.Operation == admissionv1.Delete {
+		return nil
+	}
+	templ, _, err := deserializer.Decode(getReqObject(req), nil, nil)
+	if err != nil {
+		return nil
+	}
+	unversioned := &templates.ConstraintTemplate{}
+	if err := runtimeScheme.Convert(templ, unversioned, nil); err != nil {
+		return nil
+	}
+	findings := analysis.Analyze(gkadapter.FromConstraintTemplate(unversioned))
+	warnings := make([]string, 0, len(findings))
+	for _, finding := range findings {
+		warnings = append(warnings, "static analysis: "+finding.String())
+	}
+	return warnings
+}
+
+func joinFindings(findings []analysis.Finding) string {
+	messages := make([]string, 0, len(findings))
+	for _, finding := range findings {
+		messages = append(messages, finding.String())
+	}
+	return strings.Join(messages, "; ")
 }
 
 func getReqObject(req *admission.Request) []byte {
