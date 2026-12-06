@@ -35,6 +35,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/webhookconfig/webhookconfigcache"
 	celSchema "github.com/open-policy-agent/gatekeeper/v3/pkg/drivers/k8scel/schema"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/drivers/k8scel/transform"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/escape"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/logging"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/metrics"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/operations"
@@ -284,6 +285,7 @@ type ReconcileConstraint struct {
 	tracker            *readiness.Tracker
 	processExcluder    *process.Excluder
 	webhookConfigCache *webhookconfigcache.WebhookConfigCache
+	escapeAnalyzer     *escape.Analyzer
 	getPod             func(context.Context) (*corev1.Pod, error)
 	// ifWatching allows us to short-circuit get requests
 	// that would otherwise trigger a watch. The bool returns whether
@@ -463,6 +465,9 @@ func (r *ReconcileConstraint) Reconcile(ctx context.Context, request reconcile.R
 		}
 		logRemoval(r.log, instance, enforcementAction)
 
+		// Remove the constraint's rows from the static escape report.
+		r.removeEscapeReport(instance)
+
 		// cancel expectations
 		t := r.tracker.For(instance.GroupVersionKind())
 		t.CancelExpect(instance)
@@ -609,7 +614,59 @@ func (r *ReconcileConstraint) cacheConstraint(ctx context.Context, instance *uns
 	// Track for readiness
 	t.Observe(instance)
 
+	// Static policy-escape analysis runs at constraint load time and reports
+	// the policy -> escape condition -> affected resources table. It is
+	// advisory: analysis failures must not block the constraint from loading.
+	r.analyzeEscapePaths(instance)
+
 	return nil
+}
+
+// escapeReportAnalyzer returns the controller's escape-path analyzer, lazily
+// creating one configured with the runtime Gatekeeper namespace so the built-in
+// gatekeeper-admin ServiceAccount signature matches the deployed namespace.
+func (r *ReconcileConstraint) escapeReportAnalyzer() *escape.Analyzer {
+	if r.escapeAnalyzer == nil {
+		r.escapeAnalyzer = escape.NewAnalyzer(escape.WithGatekeeperNamespace(util.GetNamespace()))
+	}
+	return r.escapeAnalyzer
+}
+
+// analyzeEscapePaths analyzes a freshly loaded constraint and logs the rows
+// produced for it as a Markdown table. The analyzer also retains the latest
+// rows per constraint so its snapshot report covers all loaded constraints.
+func (r *ReconcileConstraint) analyzeEscapePaths(instance *unstructured.Unstructured) {
+	analyzer := r.escapeReportAnalyzer()
+	if r.processExcluder != nil {
+		analyzer.UpdateConfigExcludedNamespaces(r.processExcluder.GetExcludedNamespaces(process.Webhook))
+	}
+	rows, err := analyzer.ObserveUnstructured(instance)
+	if err != nil {
+		r.log.Error(err, "failed to analyze policy escape paths while loading constraint",
+			logging.ConstraintGroup, instance.GroupVersionKind().Group,
+			logging.ConstraintKind, instance.GetKind(),
+			logging.ConstraintName, instance.GetName())
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	r.log.Info("policy escape paths detected at constraint load",
+		logging.EventType, "policy_escape_report",
+		logging.ConstraintGroup, instance.GroupVersionKind().Group,
+		logging.ConstraintKind, instance.GetKind(),
+		logging.ConstraintName, instance.GetName(),
+		"escapeFindings", len(rows),
+		"escapeTable", escape.MarkdownTableForRows(rows),
+	)
+}
+
+// removeEscapeReport drops the escape report rows for a deleted constraint.
+func (r *ReconcileConstraint) removeEscapeReport(instance *unstructured.Unstructured) {
+	if r.escapeAnalyzer == nil {
+		return
+	}
+	r.escapeAnalyzer.Remove(escape.PolicyRefOf(instance))
 }
 
 func (r *ReconcileConstraint) reportErrorOnConstraintStatus(_ context.Context, status *constraintstatusv1beta1.ConstraintPodStatus, err error, message string) error {

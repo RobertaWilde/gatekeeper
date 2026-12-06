@@ -1,0 +1,83 @@
+# Fixture for pkg/escape: one constraint per required boundary plus extra
+# signal classes. Loaded by LoadConstraints and by the escape-report CLI.
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sDenyAll
+metadata:
+  name: wildcard-exclude-all
+  annotations:
+    description: "Boundary 1a: excludedNamespaces wildcard '*' bypasses the policy everywhere"
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    excludedNamespaces: ["*"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: wildcard-kube-exclusion
+  annotations:
+    description: "Boundary 1b: wildcard kube-* exclusion reaches privileged namespaces"
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod", "Deployment"]
+    excludedNamespaces: ["kube-*"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sAppMustHaveLabels
+metadata:
+  name: app-namespace-scope
+  annotations:
+    description: "Boundary 1c: wildcard allowlist app-* leaves kube-system out of scope"
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Deployment", "Service"]
+    namespaces: ["app-*"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sNoPrivilegedWorkload
+metadata:
+  name: privileged-sa-scope
+  annotations:
+    description: "Boundary 2 target: pair with --privileged-principal system:serviceaccount:kube-system:privileged-admin"
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sBypassAnnotated
+metadata:
+  name: bypass-annotation-marker
+  annotations:
+    gatekeeper.sh/bypass: "maintenance-window-2026-12"
+spec:
+  enforcementAction: warn
+  match:
+    kinds:
+      - apiGroups: ["*"]
+        kinds: ["*"]
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sDeprecatedPolicy
+metadata:
+  name: disabled-policy
+  annotations:
+    description: "Boundary 4: spec.disabled=true means the policy enforces nothing"
+spec:
+  disabled: true
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["ConfigMap"]
